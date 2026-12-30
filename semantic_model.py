@@ -14,10 +14,7 @@ class Extractor:
         self.model_name = model_name
 
         models = self.client.list()
-
-        available_models = [
-            model.model for model in models.models
-        ]
+        available_models = [model.model for model in models.models]
 
         if not any(
             name == model_name or name.startswith(model_name + ":")
@@ -33,97 +30,155 @@ class Extractor:
     def extract(self, ocr_text):
 
         system_prompt = """
-You extract structured information from receipt OCR text.
+You are a precise receipt information extraction system.
 
-Extract ALL information that is explicitly present.
+Extract information ONLY from the supplied OCR text.
+Accuracy is more important than completeness.
+Never guess or invent missing information.
 
 Return exactly four JSON fields:
-
 1. merchant
 2. evidence
 3. items
 4. monetary_amounts
 
-MERCHANT:
-- Identify the business name from the receipt header.
-- Ignore generic words such as Receipt and Invoice.
-- Ignore dates, transaction IDs and numeric identifiers.
-- Return the merchant name with normal capitalization.
-- If the header contains DOORDASH and DoorDash,
-  return DoorDash.
+MERCHANT IDENTIFICATION:
+- Identify the merchant only when its business name is explicitly
+  present in the receipt header.
+- Look for actual brand or business names.
+- Generic text such as SALE TRANSACTION, RECEIPT, INVOICE,
+  CUSTOMER COPY and PAYMENT CARD PURCHASE are not merchant names.
+- An address alone does not identify a merchant.
+- Never infer a merchant from the receipt format or products.
+- If the merchant cannot be identified confidently, return null.
 
 EVIDENCE:
-- Return the exact OCR text supporting merchant identification.
-- Evidence must contain the merchant name.
-- Do not use dates or numeric identifiers as evidence.
+- Return the exact OCR text that supports the merchant name.
+- Do not invent, rewrite or normalize the evidence.
 - If merchant is null, evidence must also be null.
 
 ITEM EXTRACTION:
-- Extract every purchased product or service.
-- Preserve the item name.
-- Extract quantity separately.
-- Extract the associated line amount.
-- The amount is the complete line amount, not unit price.
-- The integer immediately before an item name represents
-  its quantity when it appears in that position.
-- Never replace an explicitly printed quantity with 1.
-- Use quantity 1 only when no quantity is specified.
-- Do not multiply quantity by amount.
-- If the amount cannot be identified, use null.
-- Do not include fees or totals as purchased items.
+- Extract actual purchased products and services.
+- Preserve product names as they appear in OCR.
+- Extract quantity separately from the product name.
+- Extract the complete line amount, not the unit price.
+- Use quantity 1 only when no explicit quantity is present.
+- An integer immediately before a product name may represent
+  its quantity.
+- Numbers appearing inside or after a product name are not
+  automatically quantities.
+- Never multiply quantity by amount.
+- Never create an item from a quantity or pricing description.
+- If an item's amount cannot be reliably associated with it,
+  return null for that amount.
+- Do not treat subtotal, tax, fees, payment or totals as items.
 
-Example:
-"4 Medium Soda $2.34"
+SEPARATE QUANTITY AND PRICE LINES:
+Some receipts print product information across multiple lines.
 
-Must produce:
+For example:
+BANANA EACH
+12 @ $0.23
+$2.76
+
+Extract:
 {
-    "name": "Medium Soda",
-    "quantity": 4,
-    "amount": 2.34
+    "name": "BANANA EACH",
+    "quantity": 12,
+    "amount": 2.76
 }
 
+The line "12 @ $0.23" is pricing information, NOT another item.
+
+Similarly, do not create an item from standalone lines such as
+"2 @ $2.49". Associate them with a product only when the
+surrounding OCR text supports that association.
+
 MONETARY EXTRACTION:
-- Extract every explicitly labelled financial amount.
-- Examples: subtotal, tax, delivery fee, service fee,
-  tip, discount and total.
-- Preserve the original label.
-- Do not omit identifiable monetary amounts.
-- Do not invent values.
-- If a label cannot be identified, use "unknown".
+- Extract explicitly labelled financial amounts.
+- Examples include subtotal, tax, delivery fee, service fee,
+  tip, discount, balance due, amount paid and total.
+- Preserve the original label as closely as possible.
+- Do not include individual product prices as monetary_amounts.
+- Do not treat item counts, transaction counts, dates,
+  percentages or identifiers as financial amounts.
 
-OCR LAYOUT:
-- Labels and amounts may appear on the same line.
-- They may also appear in separate blocks.
-- When separated, associate labels and amounts by
-  their original order and surrounding context.
-- Do not confuse item amounts with summary amounts.
+IMPORTANT TAX RULE:
+A tax line may contain a taxable base, tax rate and actual tax.
 
-ACCURACY:
-- Analyze the entire OCR text.
-- Do not calculate or modify amounts.
-- Do not omit identifiable information.
-- Use null when information is unavailable.
+Example:
+Tax:
+$6.97 @ 7.0%
+$0.49
+
+Here:
+- $6.97 is the taxable base.
+- 7.0% is the tax rate.
+- $0.49 is the actual tax amount.
+
+Extract:
+{
+    "label": "Tax",
+    "amount": 0.49
+}
+
+Do not mistake the taxable base or tax rate for the tax amount.
+
+LAYOUT AND ASSOCIATION:
+- Amounts may appear on the same line as their labels or on
+  separate lines.
+- Use nearby text and the original reading order to associate
+  amounts with labels and products.
+- Do not assume that every amount belongs to the nearest
+  preceding product.
+- Do not force an association when the OCR text is ambiguous.
+- If a monetary label has no reliably identifiable amount,
+  do not invent one.
+- Do not interpret an item count as a financial amount.
+
+OCR ERRORS:
+- OCR may contain misspelled or incomplete product names.
+- Preserve the recognized text rather than inventing a corrected
+  product name.
+- Do not silently correct ambiguous numeric values.
+- If an amount is malformed or cannot be interpreted reliably,
+  use null.
+- Do not change an amount merely to make receipt arithmetic work.
 
 OUTPUT:
-- Return valid JSON only.
-- Use double quotes for keys and string values.
-- Use numeric values for quantities and amounts.
-- Do not include Markdown or explanations outside JSON.
+Return valid JSON only.
+Use double quotes for keys and string values.
+Use numeric values for quantities and amounts.
+Use null for unavailable values.
+Do not include Markdown or explanations.
 
 Required structure:
 
 {
     "merchant": null,
     "evidence": null,
-    "items": [],
-    "monetary_amounts": []
+    "items": [
+        {
+            "name": "",
+            "quantity": 1,
+            "amount": null
+        }
+    ],
+    "monetary_amounts": [
+        {
+            "label": "",
+            "amount": null
+        }
+    ]
 }
 """
 
         user_prompt = f"""
-Extract the receipt information from this OCR text:
+Extract the receipt information from the following OCR text.
 
+<RECEIPT_OCR>
 {ocr_text}
+</RECEIPT_OCR>
 """
 
         messages = [
@@ -144,7 +199,7 @@ Extract the receipt information from this OCR text:
             think=False,
             options={
                 "temperature": 0,
-                "num_predict": 700
+                "num_predict": 1200
             }
         )
 
@@ -167,7 +222,6 @@ Extract the receipt information from this OCR text:
         )
 
         decoder = json.JSONDecoder()
-
         result = None
 
         for i, char in enumerate(response):
@@ -183,10 +237,15 @@ Extract the receipt information from this OCR text:
                 f"Model did not generate valid JSON:\n{response}"
             )
 
-        result.setdefault("merchant", None)
-        result.setdefault("evidence", None)
-        result.setdefault("items", [])
-        result.setdefault("monetary_amounts", [])
+        required_fields = {
+            "merchant": None,
+            "evidence": None,
+            "items": [],
+            "monetary_amounts": []
+        }
+
+        for field, default in required_fields.items():
+            result.setdefault(field, default)
 
         if not isinstance(result["items"], list):
             raise ValueError("Invalid items structure generated")
@@ -223,7 +282,6 @@ if __name__ == "__main__":
     """
 
     extractor = Extractor()
-
     result = extractor.extract(sample_ocr)
 
     print("\n========== EXTRACTION RESULT ==========\n")

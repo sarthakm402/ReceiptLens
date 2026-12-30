@@ -14,7 +14,7 @@ def release_gpu():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-raw_text = ocr.extract("test_data/image.png")
+raw_text = ocr.extract(r"test_data\e1581d93572064ac05b0a4c5cb9bf78e.jpg")
 print("\n========== OCR RESULT ==========\n")
 print(raw_text)
 del ocr

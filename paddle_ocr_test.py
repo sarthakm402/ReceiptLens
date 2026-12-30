@@ -1,7 +1,9 @@
 import torch
 from transformers import AutoProcessor, AutoModelForImageTextToText
 from PIL import Image
-image=Image.open(r"test_data\image.png").convert("RGB")
+image=Image.open(r"test_data\e1581d93572064ac05b0a4c5cb9bf78e.jpg").convert("RGB")
+print("Image size:", image.size)
+print("Image pixels:", image.width * image.height)
 model_name = "PaddlePaddle/PaddleOCR-VL-1.6"
 device = "cuda" if torch.cuda.is_available() else "cpu"
 model = AutoModelForImageTextToText.from_pretrained(
