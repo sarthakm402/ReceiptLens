@@ -1,116 +1,61 @@
 
 import json
 import os
-import time
+import re
 from ollama import Client
 
 
 class Extractor:
-
-    def __init__(self, model_name="qwen2.5vl:3b"):
-
-        print("Connecting to Ollama...")
-
-        self.client = Client(host="http://localhost:11434")
+    def __init__(
+        self,
+        model_name="qwen2.5vl:3b",
+        host="http://localhost:11434"
+    ):
         self.model_name = model_name
+        self.client = Client(host=host)
+
+        print(f"Connecting to Ollama: {model_name}")
 
         models = self.client.list()
-        available = [model.model for model in models.models]
+        available_models = [
+            model.model for model in models.models
+        ]
 
-        if not any(
-            name == model_name or name.startswith(model_name + ":")
-            for name in available
-        ):
+        if not any(model_name in model for model in available_models):
             raise RuntimeError(
-                f"Model {model_name} not found. Run: ollama pull {model_name}"
+                f"Model {model_name} is not available in Ollama."
             )
 
-        print(f"Connected to {model_name}.")
+        print("Ollama connected successfully.")
 
-    def extract(self, image_path):
+    def _parse_json(self, content):
+        content = content.strip()
 
-        if not os.path.isfile(image_path):
-            raise FileNotFoundError(f"Image not found: {image_path}")
+        content = re.sub(
+            r"^```(?:json)?\s*",
+            "",
+            content,
+            flags=re.IGNORECASE
+        )
 
-        prompt = """
-You are a document information extraction system.
+        content = re.sub(r"\s*```$", "", content)
 
-Analyze the supplied receipt or invoice image directly.
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            pass
 
-Return exactly this JSON structure:
+        start = content.find("{")
+        end = content.rfind("}")
 
-{
-    "merchant": null,
-    "evidence": null,
-    "items": [
-        {
-            "name": "Product or service name",
-            "quantity": 1,
-            "amount": 0.00
-        }
-    ],
-    "monetary_amounts": [
-        {
-            "label": "Subtotal",
-            "amount": 0.00
-        }
-    ]
-}
+        if start == -1 or end == -1 or end <= start:
+            raise ValueError(
+                "Model did not return a valid JSON object."
+            )
 
+        return json.loads(content[start:end + 1])
 
-MERCHANT:
-- Merchant means the actual business or store name.
-- An address, phone number, store number, or transaction
-  description is NOT a merchant name.
-- Do not combine address and contact details into merchant.
-- Evidence must contain the actual visible business name.
-- If the business name cannot be identified, return null.
-
-ITEMS:
-- Treat every visually distinct purchased product line
-  as a separate item.
-- Do not merge identical product names appearing on
-  separate receipt lines.
-- Quantity is the quantity explicitly associated with
-  that particular product line.
-- Do not infer quantity from repeated product names.
-- Amount is the line total, not the unit price.
-- Associate each price with the product using its
-  horizontal and vertical alignment.
-- Never assign a nearby price merely because it is
-  the next number in the document.
-- If the price association is uncertain, return null.
-- Never guess or correct a price using other receipt data.
-
-
-MONETARY AMOUNTS:
-
-- Extract amounts according to their printed labels.
-- Subtotal means the amount before tax and additional charges.
-- Total means the final transaction amount.
-- Balance to pay means the remaining amount due.
-- Amount paid means the payment amount.
-- Never classify an amount as Subtotal merely because
-  it is the largest monetary value.
-- Never classify Total or Balance to pay as Subtotal.
-- If the receipt does not explicitly show a subtotal,
-  omit the Subtotal entry.
-- Do not calculate subtotal from item amounts.
-- Do not substitute the total for a missing subtotal.
-- Preserve the exact printed monetary label.
-
-
-ACCURACY:
-- Uncertainty must be represented as null or omission.
-- Never fabricate information to complete the JSON.
-- Do not infer missing values through arithmetic.
-
-Return valid JSON only.
-No markdown or explanations.
-"""
-
-        start = time.time()
-
+    def _ask(self, image_path, prompt):
         response = self.client.chat(
             model=self.model_name,
             messages=[
@@ -120,20 +65,246 @@ No markdown or explanations.
                     "images": [image_path]
                 }
             ],
-            format="json",
             options={
                 "temperature": 0,
-                "num_predict": 1800
+                "num_predict": 1600,
+                "repeat_penalty": 1.05,
+                "num_ctx": 8192
             }
         )
 
-        raw_output = response.message.content
+        content = response.message.content
 
-        print("\n========== RAW MODEL RESPONSE ==========\n")
-        print(raw_output)
+        if not content:
+            raise ValueError("Model returned an empty response.")
 
-        try:
-            result = json.loads(raw_output)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"Invalid JSON returned by model: {error}")
-        return result
+        return self._parse_json(content)
+
+    def _extract_items(self, image_path):
+        prompt = """
+You are an expert receipt data extraction system.
+
+Examine the ENTIRE receipt image carefully.
+
+Extract ONLY purchased product lines.
+
+Return this exact JSON structure:
+
+{
+    "items": [
+        {
+            "name": "Product name",
+            "quantity": 1,
+            "amount": 3.29
+        }
+    ]
+}
+
+IMPORTANT RULES:
+
+1. Read product names and prices from their visual positions
+   on the receipt, not from assumed text order.
+
+2. Associate each product with its own printed price.
+   Prices may be aligned on the far right of the receipt.
+
+3. Preserve duplicate products. If the same product appears
+   twice as separate receipt entries, keep both entries.
+
+4. Do not combine separate product entries.
+
+5. Quantity:
+   - Use the explicitly printed quantity when available.
+   - If no quantity is printed, use 1.
+   - A line such as "12 @ $0.23" is a quantity/price
+     continuation, not a separate product.
+   - Associate such a continuation with its product only
+     when the visual relationship is clear.
+
+6. Amount:
+   - Return the extended amount charged for that product line.
+   - Do not confuse unit price with the extended amount.
+   - If the price is unreadable or ambiguous, return null.
+   - Never guess a price.
+
+7. Exclude:
+   - Tax
+   - Subtotal
+   - Total
+   - Discounts that are not product lines
+   - Payment information
+   - Card details
+   - Store information
+   - Transaction metadata
+
+8. Do not invent missing products or quantities.
+
+9. Preserve the original order of product entries.
+
+10. Return JSON only. No markdown or explanation.
+
+If there are no identifiable product lines, return:
+{"items": []}
+"""
+        result = self._ask(image_path, prompt)
+
+        items = result.get("items", [])
+
+        if not isinstance(items, list):
+            raise ValueError("Invalid items structure from model.")
+
+        cleaned_items = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+
+            name = item.get("name")
+
+            if not name or not str(name).strip():
+                continue
+
+            cleaned_items.append({
+                "name": str(name).strip(),
+                "quantity": item.get("quantity", 1),
+                "amount": item.get("amount")
+            })
+
+        return cleaned_items
+
+    def _extract_details(self, image_path):
+        prompt = """
+You are an expert receipt financial information extraction system.
+
+Examine the ENTIRE receipt image.
+
+Extract merchant information and financial amounts.
+
+Return this exact JSON structure:
+
+{
+    "merchant": null,
+    "evidence": null,
+    "monetary_amounts": [
+        {
+            "label": "subtotal",
+            "amount": 25.50
+        }
+    ]
+}
+
+RULES:
+
+MERCHANT:
+- Extract the merchant/store name only if visibly printed.
+- Do not mistake an address, product name or payment
+  provider for the merchant.
+- If uncertain, return null.
+
+EVIDENCE:
+- Briefly describe the visible evidence supporting
+  the merchant identification.
+- If merchant is null, return null.
+
+MONETARY AMOUNTS:
+Extract all clearly identifiable financial totals, including:
+- Subtotal
+- Tax
+- Taxable base
+- Discounts
+- Fees
+- Tip
+- Total
+- Grand total
+- Balance to pay
+- Amount paid
+
+CRITICAL DISTINCTIONS:
+
+1. A taxable base is NOT the tax amount.
+   For example:
+   "Tax: $6.97 @ 7.0%"
+   "$6.97" is the taxable base.
+   It is NOT the tax charged.
+
+2. The actual tax charged may appear separately,
+   for example "$0.49".
+
+3. Do not mistake product prices for subtotal or total.
+
+4. If balance to pay and total purchase show the same
+   amount, preserve both labels.
+
+5. Preserve separate financial entries even when
+   their amounts are identical.
+
+6. Do not invent values.
+
+7. Use null when an amount cannot be read reliably.
+
+8. Return numeric amounts without currency symbols.
+
+9. Return JSON only. No markdown or explanation.
+
+If no financial amounts are identifiable, return:
+{
+    "merchant": null,
+    "evidence": null,
+    "monetary_amounts": []
+}
+"""
+        result = self._ask(image_path, prompt)
+
+        amounts = result.get("monetary_amounts", [])
+
+        if not isinstance(amounts, list):
+            raise ValueError(
+                "Invalid monetary_amounts structure from model."
+            )
+
+        cleaned_amounts = []
+
+        for entry in amounts:
+            if not isinstance(entry, dict):
+                continue
+
+            label = entry.get("label")
+
+            if not label:
+                continue
+
+            cleaned_amounts.append({
+                "label": str(label).strip(),
+                "amount": entry.get("amount")
+            })
+
+        return {
+            "merchant": result.get("merchant"),
+            "evidence": result.get("evidence"),
+            "monetary_amounts": cleaned_amounts
+        }
+
+    def extract(self, image_path):
+        if not os.path.isfile(image_path):
+            raise FileNotFoundError(
+                f"Receipt image not found: {image_path}"
+            )
+
+        print("\n========== PASS 1: ITEM EXTRACTION ==========")
+
+        items = self._extract_items(image_path)
+
+        print(f"Extracted {len(items)} product entries.")
+
+        print("\n========== PASS 2: FINANCIAL EXTRACTION ==========")
+
+        details = self._extract_details(image_path)
+
+        receipt = {
+            "merchant": details["merchant"],
+            "evidence": details["evidence"],
+            "items": items,
+            "monetary_amounts": details["monetary_amounts"]
+        }
+
+        return receipt

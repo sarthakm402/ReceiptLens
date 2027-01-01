@@ -1,22 +1,48 @@
 
-from validator import validate_receipt
 from semantic_model import Extractor
-import json
-import gc
-import torch
-extractor = Extractor()
-def release_gpu():
-    gc.collect()
+from validator import validate_receipt
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-img_path = r"test_data\e1581d93572064ac05b0a4c5cb9bf78e.jpg"
-receipt = extractor.extract(img_path)
-print("\n========== RECEIPT DATA ==========\n")
-print(json.dumps(receipt, indent=4))
-del extractor
-release_gpu()
-validation = validate_receipt(receipt)
-print("\n========== VALIDATION ==========\n")
-print(json.dumps(validation, indent=4))
+import json
+
+
+IMAGE_PATH = (
+    r"test_data\e1581d93572064ac05b0a4c5cb9bf78e.jpg"
+)
+
+
+def main():
+    extractor = Extractor(
+        model_name="qwen2.5vl:3b"
+    )
+
+    try:
+        receipt = extractor.extract(IMAGE_PATH)
+
+        print("\n========== RECEIPT DATA ==========\n")
+
+        print(
+            json.dumps(
+                receipt,
+                indent=4,
+                ensure_ascii=False
+            )
+        )
+
+        print("\n========== VALIDATION ==========\n")
+
+        validation = validate_receipt(receipt)
+
+        print(
+            json.dumps(
+                validation,
+                indent=4,
+                ensure_ascii=False
+            )
+        )
+
+    finally:
+        del extractor
+
+
+if __name__ == "__main__":
+    main()
