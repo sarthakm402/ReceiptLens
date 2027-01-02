@@ -6,9 +6,10 @@ from ollama import Client
 
 
 class Extractor:
+
     def __init__(
         self,
-        model_name="qwen2.5vl:3b",
+        model_name,
         host="http://localhost:11434"
     ):
         self.model_name = model_name
@@ -17,18 +18,24 @@ class Extractor:
         print(f"Connecting to Ollama: {model_name}")
 
         models = self.client.list()
+
         available_models = [
             model.model for model in models.models
         ]
 
-        if not any(model_name in model for model in available_models):
+        if not any(
+            model_name == model or model_name in model
+            for model in available_models
+        ):
             raise RuntimeError(
-                f"Model {model_name} is not available in Ollama."
+                f"Model {model_name} is not available in Ollama.\n"
+                f"Available models: {available_models}"
             )
 
         print("Ollama connected successfully.")
 
     def _parse_json(self, content):
+
         content = content.strip()
 
         content = re.sub(
@@ -38,10 +45,15 @@ class Extractor:
             flags=re.IGNORECASE
         )
 
-        content = re.sub(r"\s*```$", "", content)
+        content = re.sub(
+            r"\s*```$",
+            "",
+            content
+        )
 
         try:
             return json.loads(content)
+
         except json.JSONDecodeError:
             pass
 
@@ -50,37 +62,74 @@ class Extractor:
 
         if start == -1 or end == -1 or end <= start:
             raise ValueError(
-                "Model did not return a valid JSON object."
+                f"Model did not return valid JSON.\n"
+                f"Response: {content[:1500]}"
             )
 
-        return json.loads(content[start:end + 1])
+        try:
+            return json.loads(content[start:end + 1])
 
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"JSON parsing failed: {e}\n"
+                f"Response: {content[:1500]}"
+            )
+
+ 
     def _ask(self, image_path, prompt):
-        response = self.client.chat(
-            model=self.model_name,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt,
-                    "images": [image_path]
-                }
-            ],
-            options={
-                "temperature": 0,
-                "num_predict": 1600,
-                "repeat_penalty": 1.05,
-                "num_ctx": 8192
+
+     if not os.path.isfile(image_path):
+        raise FileNotFoundError(image_path)
+
+     response = self.client.chat(
+        model=self.model_name,
+
+        messages=[
+            {
+                "role": "user",
+                "content": prompt,
+                "images": [image_path]
             }
+        ],
+
+        format="json",
+        think=False,
+        stream=False,
+
+        options={
+            "temperature": 0,
+            "num_predict": 4096,
+            "num_ctx": 8192,
+            "repeat_penalty": 1.05
+        }
+    )
+
+     message = response.message
+
+     content = message.content or ""
+     thinking = getattr(message, "thinking", "") or ""
+
+     print("\n========== MODEL RESPONSE ==========")
+     print("Model:", self.model_name)
+     print("Thinking characters:", len(thinking))
+     print("Content length:", len(content))
+     print("Content:", repr(content[:1500]))
+     print("Done:", response.done)
+     print("Done reason:", response.done_reason)
+     print("====================================\n")
+
+     if not content.strip():
+        raise ValueError(
+            "Model exhausted its generation budget.\n"
+            f"Thinking characters: {len(thinking)}\n"
+            f"Done reason: {response.done_reason}"
         )
 
-        content = response.message.content
+     return self._parse_json(content)
 
-        if not content:
-            raise ValueError("Model returned an empty response.")
-
-        return self._parse_json(content)
 
     def _extract_items(self, image_path):
+
         prompt = """
 You are an expert receipt data extraction system.
 
@@ -101,61 +150,71 @@ Return this exact JSON structure:
 }
 
 IMPORTANT RULES:
-
+0. Remember these should be actual products not things like grocery taxable or things of that manner.
 1. Read product names and prices from their visual positions
    on the receipt, not from assumed text order.
 
 2. Associate each product with its own printed price.
-   Prices may be aligned on the far right of the receipt.
 
-3. Preserve duplicate products. If the same product appears
-   twice as separate receipt entries, keep both entries.
+3. Preserve duplicate products.
 
 4. Do not combine separate product entries.
 
+ 
 5. Quantity:
-   - Use the explicitly printed quantity when available.
-   - If no quantity is printed, use 1.
-   - A line such as "12 @ $0.23" is a quantity/price
-     continuation, not a separate product.
-   - Associate such a continuation with its product only
-     when the visual relationship is clear.
+   - Use explicitly printed quantity.
+   - If absent, use 1.
+   - A line such as "12 @ $0.23" is a continuation.
+   - Do not treat it as a separate product.
 
 6. Amount:
-   - Return the extended amount charged for that product line.
-   - Do not confuse unit price with the extended amount.
-   - If the price is unreadable or ambiguous, return null.
-   - Never guess a price.
+   - Return the extended amount charged.
+   - Do not confuse unit price with extended price.
+   - If unreadable, return null.
+   - Never guess.
 
-7. Exclude:
-   - Tax
-   - Subtotal
-   - Total
-   - Discounts that are not product lines
-   - Payment information
-   - Card details
-   - Store information
-   - Transaction metadata
+7. Exclude tax, subtotal, total, discounts,
+   payment information and store information.
 
-8. Do not invent missing products or quantities.
+8. Preserve original entry order.
 
-9. Preserve the original order of product entries.
+9. Return JSON only.
 
-10. Return JSON only. No markdown or explanation.
+11. IMPORTANT: Some products have continuation lines.
 
-If there are no identifiable product lines, return:
+Example:
+BANANA EACH                  $3.49
+12 @ $0.23                   $2.76
+
+Interpretation:
+- Product: BANANA EACH
+- Quantity: 12 as it is explicitly printed on the continuation line.
+- Unit price: $0.23
+- Extended amount: $2.76
+
+
+12. The amount field MUST always contain the final
+    extended line amount, not the unit price.
+
+13. Return all monetary amounts as JSON numbers.
+    Never include currency symbols or quotes.
+
+If no products are identifiable:
+
 {"items": []}
 """
+
         result = self._ask(image_path, prompt)
 
         items = result.get("items", [])
 
         if not isinstance(items, list):
-            raise ValueError("Invalid items structure from model.")
+            raise ValueError("Invalid items structure.")
 
         cleaned_items = []
 
         for item in items:
+
             if not isinstance(item, dict):
                 continue
 
@@ -173,14 +232,13 @@ If there are no identifiable product lines, return:
         return cleaned_items
 
     def _extract_details(self, image_path):
+
         prompt = """
-You are an expert receipt financial information extraction system.
+You are an expert receipt financial extraction system.
 
 Examine the ENTIRE receipt image.
 
-Extract merchant information and financial amounts.
-
-Return this exact JSON structure:
+Return:
 
 {
     "merchant": null,
@@ -193,21 +251,32 @@ Return this exact JSON structure:
     ]
 }
 
-RULES:
+MERCHANT IDENTIFICATION:
 
-MERCHANT:
-- Extract the merchant/store name only if visibly printed.
-- Do not mistake an address, product name or payment
-  provider for the merchant.
-- If uncertain, return null.
+The merchant means the actual business or store name.
+
+Never use:
+- Street addresses
+- City or state names
+- ZIP codes
+- Store numbers
+- Phone numbers
+- Payment providers
+-Customer names
+
+If the business name is not explicitly visible,
+return null.
+
+Do not infer the merchant from its address.
 
 EVIDENCE:
-- Briefly describe the visible evidence supporting
-  the merchant identification.
-- If merchant is null, return null.
+
+- Briefly explain visible evidence for merchant identification.
+- Return null if merchant is null.
 
 MONETARY AMOUNTS:
-Extract all clearly identifiable financial totals, including:
+
+Extract all clearly identifiable:
 - Subtotal
 - Tax
 - Taxable base
@@ -219,52 +288,48 @@ Extract all clearly identifiable financial totals, including:
 - Balance to pay
 - Amount paid
 
-CRITICAL DISTINCTIONS:
+CRITICAL:
 
-1. A taxable base is NOT the tax amount.
-   For example:
-   "Tax: $6.97 @ 7.0%"
-   "$6.97" is the taxable base.
-   It is NOT the tax charged.
+1. Taxable base is NOT tax charged.
 
-2. The actual tax charged may appear separately,
-   for example "$0.49".
+2. If a receipt shows:
+   Taxable base: $6.97
+   Tax: $0.49
 
-3. Do not mistake product prices for subtotal or total.
+   Extract them separately.
 
-4. If balance to pay and total purchase show the same
-   amount, preserve both labels.
+3. Do not mistake product prices for totals.
 
-5. Preserve separate financial entries even when
-   their amounts are identical.
+4. Preserve different financial labels even if amounts match.
 
-6. Do not invent values.
+5. Do not invent values.
 
-7. Use null when an amount cannot be read reliably.
+6. Use null for unreadable amounts.
 
-8. Return numeric amounts without currency symbols.
+7. Return numbers without currency symbols.
 
-9. Return JSON only. No markdown or explanation.
+8. Return JSON only.
 
-If no financial amounts are identifiable, return:
+If no financial amounts are identifiable:
+
 {
     "merchant": null,
     "evidence": null,
     "monetary_amounts": []
 }
 """
+
         result = self._ask(image_path, prompt)
 
         amounts = result.get("monetary_amounts", [])
 
         if not isinstance(amounts, list):
-            raise ValueError(
-                "Invalid monetary_amounts structure from model."
-            )
+            raise ValueError("Invalid monetary amounts structure.")
 
         cleaned_amounts = []
 
         for entry in amounts:
+
             if not isinstance(entry, dict):
                 continue
 
@@ -285,6 +350,7 @@ If no financial amounts are identifiable, return:
         }
 
     def extract(self, image_path):
+
         if not os.path.isfile(image_path):
             raise FileNotFoundError(
                 f"Receipt image not found: {image_path}"

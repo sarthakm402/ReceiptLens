@@ -6,13 +6,13 @@ import json
 
 
 IMAGE_PATH = (
-    r"test_data\e1581d93572064ac05b0a4c5cb9bf78e.jpg"
+    r"test_data\image.png"
 )
 
 
 def main():
     extractor = Extractor(
-        model_name="qwen2.5vl:3b"
+        model_name="qwen3-vl:4b-instruct"
     )
 
     try:
